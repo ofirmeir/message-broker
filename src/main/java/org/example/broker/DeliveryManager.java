@@ -3,6 +3,8 @@ package org.example.broker;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.example.persistence.Persistence;
 import org.example.protocol.Message;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -17,6 +19,7 @@ import java.util.concurrent.*;
  * strict per-recipient ordering: only one in-flight message per recipient is allowed.
  */
 public class DeliveryManager {
+    private static final Logger log = LoggerFactory.getLogger(DeliveryManager.class);
     private final Persistence persistence;
     private final Map<String, ConnectionContext> connections;
     private final Map<String, String> inFlight = new ConcurrentHashMap<>(); // recipient -> messageId
@@ -60,9 +63,9 @@ public class DeliveryManager {
             }
         } catch (SQLException ex) {
             // log and continue
-            System.err.println("DeliveryManager SQLException: " + ex.getMessage());
+            log.error("SQLException in pollAndDeliver", ex);
         } catch (Exception ex) {
-            System.err.println("DeliveryManager exception: " + ex.getMessage());
+            log.error("Exception in pollAndDeliver", ex);
         }
     }
 
@@ -70,12 +73,14 @@ public class DeliveryManager {
         // Clear in-flight if messageId matches expected
         String current = inFlight.get(recipient);
         if (current != null && current.equals(messageId)) {
+            // remove in-flight marker so next claim is allowed
             inFlight.remove(recipient);
-            // schedule next delivery for this recipient
+            // immediately try to claim and deliver the next message for this recipient
             try {
-                scheduler.schedule(() -> deliverNextFor(recipient), 10, TimeUnit.MILLISECONDS);
+                // call directly (synchronized inside) to avoid scheduling races
+                claimAndDeliver(recipient);
             } catch (Exception ex) {
-                System.err.println("DeliveryManager schedule deliverNextFor failed: " + ex.getMessage());
+                log.error("onAck claimAndDeliver failed for recipient={}", recipient, ex);
             }
         }
     }
@@ -85,9 +90,40 @@ public class DeliveryManager {
      */
     public void onClientAvailable(String clientId) {
         try {
-            scheduler.execute(() -> deliverNextFor(clientId));
+            // trigger claim attempt asynchronously
+            scheduler.execute(() -> {
+                try { claimAndDeliver(clientId); } catch (Exception ex) { log.error("onClientAvailable claim failed for clientId={}", clientId, ex); }
+            });
         } catch (Exception ex) {
-            System.err.println("DeliveryManager.onClientAvailable failed: " + ex.getMessage());
+            log.error("onClientAvailable failed for clientId={}", clientId, ex);
+        }
+    }
+
+    /**
+     * Called when a client connection is closed; clear any in-memory in-flight tracking
+     * so requeued messages can be claimed.
+     */
+    public void onClientDisconnected(String clientId) {
+        inFlight.remove(clientId);
+    }
+
+    /**
+     * Handle a client disconnect atomically: clear in-memory in-flight and requeue any DB
+     * in_flight outbox rows for the recipient. This avoids races between close and delivery.
+     */
+    public void handleDisconnect(String clientId) {
+        try {
+            synchronized (this) {
+                inFlight.remove(clientId);
+                try {
+                    int moved = persistence.requeueRecipientOutbox(clientId);
+                    log.debug("handleDisconnect: requeued={} for {}", moved, clientId);
+                } catch (Exception ex) {
+                    log.error("handleDisconnect requeue failed for clientId={}", clientId, ex);
+                }
+            }
+        } catch (Exception ex) {
+            log.error("handleDisconnect exception for clientId={}", clientId, ex);
         }
     }
 
@@ -96,12 +132,33 @@ public class DeliveryManager {
      * Respects single in-flight constraint.
      */
     private void deliverNextFor(String recipient) {
+        // delegate to claimAndDeliver which performs synchronized claim+enqueue
         try {
-            // skip if already has in-flight or no connection
+            claimAndDeliver(recipient);
+        } catch (Exception ex) {
+            log.error("deliverNextFor exception for recipient={}", recipient, ex);
+        }
+    }
+
+    /**
+     * Claim and deliver a single outbox item for recipient. This method is synchronized
+     * to avoid races updating the inFlight map and claiming DB rows.
+     */
+    private synchronized void claimAndDeliver(String recipient) {
+        try {
             if (inFlight.containsKey(recipient)) return;
             ConnectionContext ctx = connections.get(recipient);
             if (ctx == null) return;
-            Optional<Message> opt = persistence.claimOutboxForRecipient(recipient, "onavail-" + recipient + "-" + System.nanoTime());
+            // minimal sanity checks: ensure channel is open and clientId matches
+            try {
+                if (ctx.getClientId() == null || !recipient.equals(ctx.getClientId()) || !ctx.channel().isOpen()) {
+                    // cannot deliver now
+                    return;
+                }
+            } catch (Exception ex) {
+                return;
+            }
+            Optional<Message> opt = persistence.claimOutboxForRecipient(recipient, "claim-" + recipient + "-" + System.nanoTime());
             if (opt.isPresent()) {
                 Message m = opt.get();
                 byte[] payload = mapper.writeValueAsString(m).getBytes(StandardCharsets.UTF_8);
@@ -110,15 +167,23 @@ public class DeliveryManager {
                 framed.put(payload);
                 framed.flip();
                 ctx.enqueueOutbound(framed);
+                log.debug("claimAndDeliver: enqueued message={} to={}", m.getId(), recipient);
                 inFlight.put(recipient, m.getId());
             }
         } catch (SQLException ex) {
-            System.err.println("DeliveryManager SQLException in deliverNextFor: " + ex.getMessage());
+            log.error("SQLException in claimAndDeliver for recipient={}", recipient, ex);
         } catch (Exception ex) {
-            System.err.println("DeliveryManager exception in deliverNextFor: " + ex.getMessage());
+            log.error("Exception in claimAndDeliver for recipient={}", recipient, ex);
         }
     }
 }
+
+
+
+
+
+
+
 
 
 

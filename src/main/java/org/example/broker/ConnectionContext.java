@@ -7,10 +7,15 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 import java.util.Queue;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * Holds per-connection state: read buffer, outbound queue and client id.
  */
+@SuppressWarnings("resource")
 public class ConnectionContext {
+    private static final Logger log = LoggerFactory.getLogger(ConnectionContext.class);
     private final SocketChannel channel;
     private final SelectionKey key;
     private final ByteBuffer readBuffer = ByteBuffer.allocate(8192);
@@ -27,12 +32,14 @@ public class ConnectionContext {
 
     public ByteBuffer readBuffer() { return readBuffer; }
 
+    @SuppressWarnings("resource")
     public synchronized void enqueueOutbound(ByteBuffer buf) {
         // clone buffer to decouple position from caller
         ByteBuffer copy = ByteBuffer.allocate(buf.remaining());
         copy.put(buf);
         copy.flip();
         outbound.add(copy);
+        log.debug("enqueueOutbound: queued bytes={} for key={} clientId={}", copy.remaining(), key, clientId);
         // ensure OP_WRITE is set if key still valid
         try {
             if (key != null && key.isValid()) {
@@ -44,10 +51,13 @@ public class ConnectionContext {
         }
     }
 
+    @SuppressWarnings("resource")
     public synchronized void handleWrite() throws IOException {
         while (!outbound.isEmpty()) {
             ByteBuffer b = outbound.peek();
-            channel.write(b);
+            int before = b.remaining();
+            int written = channel.write(b);
+            log.debug("handleWrite: wrote={} bytes (before={}) to key={} clientId={}", written, before, key, clientId);
             if (b.hasRemaining()) {
                 // socket buffer full; keep remaining for later
                 break;
@@ -60,12 +70,11 @@ public class ConnectionContext {
         }
     }
 
-    public synchronized int outboundQueueSize() {
-        return outbound.size();
-    }
 
     public void setClientId(String clientId) { this.clientId = clientId; }
     public String getClientId() { return clientId; }
 }
+
+
 
 

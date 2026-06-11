@@ -2,6 +2,8 @@ package org.example.persistence;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.example.protocol.Message;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
@@ -11,6 +13,7 @@ import java.sql.*;
 import java.util.Optional;
 
 public class Persistence {
+    private static final Logger log = LoggerFactory.getLogger(Persistence.class);
     private final Connection conn;
     private final ObjectMapper mapper = new ObjectMapper();
 
@@ -104,7 +107,7 @@ public class Persistence {
                 ps2.setLong(4, now);
                 int u = ps2.executeUpdate();
                 conn.commit();
-                System.out.println("Persistence.insertMessageWithOutbox: id=" + m.getId() + " to=" + m.getTo() + " outboxInserted=" + u);
+                log.debug("insertMessageWithOutbox: id={} to={} outboxInserted={}", m.getId(), m.getTo(), u);
                 return u == 1;
             }
         } catch (SQLException ex) {
@@ -143,7 +146,7 @@ public class Persistence {
                 if (rs.next()) {
                     Message m = new Message(rs.getString("id"), rs.getString("from_client"), rs.getString("to_client"),
                             rs.getObject("seq") == null ? null : rs.getLong("seq"), rs.getString("body"), rs.getLong("created_at"));
-                    System.out.println("Persistence.claimOutboxForRecipient: workerId=" + workerId + " claimed=" + m.getId() + " to=" + m.getTo());
+                    log.debug("claimOutboxForRecipient: workerId={} claimed={} to={}", workerId, m.getId(), m.getTo());
                     return java.util.Optional.of(m);
                 }
             }
@@ -195,6 +198,20 @@ public class Persistence {
         }
     }
 
+    /**
+     * Requeue any in_flight outbox rows for a specific recipient immediately.
+     */
+    public synchronized int requeueRecipientOutbox(String recipient) throws SQLException {
+        String sql = "UPDATE outbox SET state='pending', locked_by=NULL, locked_at=NULL, created_at=? WHERE state='in_flight' AND to_client=?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, System.currentTimeMillis());
+            ps.setString(2, recipient);
+            int u = ps.executeUpdate();
+            if (u > 0) log.debug("requeueRecipientOutbox: recipient={} moved={}", recipient, u);
+            return u;
+        }
+    }
+
     public synchronized int requeueStaleInFlight(long olderThanMillis) throws SQLException {
         // keep old behavior for messages table compatibility
         long cutoff = System.currentTimeMillis() - olderThanMillis;
@@ -234,7 +251,7 @@ public class Persistence {
             ps.setLong(2, System.currentTimeMillis());
             ps.setString(3, clientId);
             int r = ps.executeUpdate();
-            System.out.println("Persistence.addClient: clientId=" + clientId + " result=" + r);
+            log.debug("addClient: clientId={} result={}", clientId, r);
             return r > 0;
         }
     }
@@ -246,7 +263,7 @@ public class Persistence {
             ps.setLong(2, System.currentTimeMillis());
             ps.setString(3, clientId);
             int r = ps.executeUpdate();
-            System.out.println("Persistence.setClientAvailable: clientId=" + clientId + " available=" + available + " result=" + r);
+            log.debug("setClientAvailable: clientId={} available={} result={}", clientId, available, r);
             return r > 0;
         }
     }
@@ -255,7 +272,7 @@ public class Persistence {
         String sql = "UPDATE clients SET available=0";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             int r = ps.executeUpdate();
-            System.out.println("Persistence.markAllClientsUnavailable: updated=" + r);
+            log.debug("markAllClientsUnavailable: updated={}", r);
             return r;
         }
     }
@@ -274,7 +291,7 @@ public class Persistence {
             ps.setString(1, clientId);
             try (ResultSet rs = ps.executeQuery()) {
                 boolean exists = rs.next();
-                System.out.println("Persistence.clientExists: clientId=" + clientId + " exists=" + exists);
+                log.debug("clientExists: clientId={} exists={}", clientId, exists);
                 return exists;
             }
         }
@@ -289,6 +306,25 @@ public class Persistence {
             }
         }
         return res;
+    }
+
+    /**
+     * Return a simple textual dump of outbox rows for a recipient (useful for debugging tests).
+     */
+    public synchronized java.util.List<String> dumpOutboxRows(String recipient) throws SQLException {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        String sql = "SELECT id, message_id, state, locked_by, locked_at, attempts, created_at, delivered_at FROM outbox WHERE to_client=? ORDER BY created_at";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, recipient);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String line = String.format("id=%s state=%s locked_by=%s locked_at=%s attempts=%d created_at=%s delivered_at=%s",
+                            rs.getString("id"), rs.getString("state"), rs.getString("locked_by"), rs.getString("locked_at"), rs.getInt("attempts"), rs.getString("created_at"), rs.getString("delivered_at"));
+                    out.add(line);
+                }
+            }
+        }
+        return out;
     }
 
     public synchronized Optional<Message> claimNextMessageForRecipient(String recipient, String workerId) throws SQLException {
@@ -363,6 +399,8 @@ public class Persistence {
         return 0;
     }
 }
+
+
 
 
 

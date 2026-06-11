@@ -13,6 +13,19 @@ Requirements
 - Java 17+ runtime (JDK 17 recommended). The code is compiled with source/target 17.
 - Maven 3.x to build and run tests.
 
+Logging
+
+- The project uses `slf4j-simple` for logging.
+- Default log level is `DEBUG`, configured in `src/main/resources/simplelogger.properties`.
+- To change the log level at runtime, set one of these system properties before launching the app:
+
+```powershell
+java -Dorg.slf4j.simpleLogger.defaultLogLevel=info -cp target\message-broker-1.0-SNAPSHOT.jar org.example.Main
+```
+
+- Supported values include `trace`, `debug`, `info`, `warn`, and `error`.
+- You can also edit `src/main/resources/simplelogger.properties` if you want a different default for all runs.
+
 Build
 
 Open a terminal and run:
@@ -42,4 +55,5 @@ mvn test
 Notes
 - Tests are intentionally conservative and create temporary SQLite files per test. If you run tests repeatedly you may see files in the working directory; these are temporary DBs created by the tests.
 - The broker listens on port 9090 by default when run via `Main`. Tests use other ports to avoid collisions.
+
 
