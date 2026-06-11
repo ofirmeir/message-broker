@@ -3,11 +3,16 @@ package org.example.harness;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 /**
  * Simple stress harness that starts multiple client simulators and sends messages.
  * Use as: java -cp target/message-broker-1.0-SNAPSHOT.jar org.example.harness.StressHarness
  */
 public class StressHarness {
+    private static final Logger log = LoggerFactory.getLogger(StressHarness.class);
+
     public static void main(String[] args) throws Exception {
         String host = "127.0.0.1";
         int port = 9090;
@@ -38,7 +43,7 @@ public class StressHarness {
 
         // print receive counts
         for (ClientSimulator s : sims) {
-            System.out.println(s.getId() + " received=" + s.getReceived().size());
+            log.debug("{} received={}", s.getId(), s.getReceived().size());
             s.close();
         }
     }

@@ -10,8 +10,29 @@ Goals and Guarantees
 Summary of approach
 - Transport: TCP with length-framed JSON messages over java.nio non-blocking sockets (Selector). The server accepts producer messages, persists them synchronously, and returns a quick acceptance acknowledgement to producers. Delivery to consumers is decoupled: workers claim messages from SQLite and enqueue them to per-connection outbound buffers so slow consumers don't block accepting new messages.
 - Persistence: SQLite (WAL). Messages are stored in a `messages` table with states ('queued', 'in_flight', 'delivered'), attempt counters and lock metadata (locked_by, locked_at). A `delivered_log` records delivered message ids to aid dedup.
+ - Persistence: SQLite (WAL). Messages are stored in a `messages` table with states ('queued', 'in_flight', 'delivered'), attempt counters and lock metadata (locked_by, locked_at). A `delivered_log` records delivered message ids to aid dedup.
+ - Outbox: an `outbox` table holds delivery lifecycle for messages (pending, in_flight, delivered). The broker inserts an outbox row atomically when a SEND is accepted so delivery can be performed independently from acceptance.
 - Delivery: single in-flight delivery per recipient (strict per-recipient ordering). Delivery workers atomically claim the next queued message for a recipient (UPDATE ... WHERE id=(SELECT ... LIMIT 1)), mark it as 'in_flight', and enqueue the serialized frame to the recipient's outbound buffer. They do not block on socket writes.
 - ACK boundary: the runtime considers a message "accepted" when the broker has durably persisted the message to the DB and returned an acceptance frame to the producer. The message is considered "delivered" only after the recipient's client sends an explicit ACK and the broker marks the message 'delivered' persistently.
+
+Outbox pattern & delivery flow
+------------------------------
+- Purpose: the `outbox` table decouples the acceptance of messages from their delivery lifecycle. By creating an outbox row at the same time the `messages` row is inserted (one DB transaction), the broker guarantees that accepted messages are immediately visible to delivery workers while keeping delivery state separate from message payload storage.
+- Schema (summary): `outbox(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, to_client TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', locked_by TEXT, locked_at INTEGER, attempts INTEGER DEFAULT 0, created_at INTEGER NOT NULL, delivered_at INTEGER)`.
+- States: `pending` (awaiting claim), `in_flight` (claimed and sent to a client, awaiting ACK), `delivered` (ACK received and persisted).
+- Atomic acceptance+outbox insert: implementation uses `insertMessageWithOutbox(message)` which performs `INSERT OR IGNORE` into `messages` and then inserts a corresponding `outbox` row inside a single transaction. This ensures acceptance (producer ack) only after the outbox row exists.
+- Claiming for delivery: workers use an atomic UPDATE-with-subselect to claim the oldest `pending` outbox row for a recipient and set it to `in_flight` with `locked_by` and `locked_at`. A subsequent SELECT returns the joined `messages` row for delivery. This SQL pattern prevents multiple workers from claiming the same row.
+- Delivery lifecycle: after claiming, the broker enqueues the message frame to the recipient's outbound buffer (non-blocking). When the recipient sends an `ack`, the broker calls `markOutboxDelivered(messageId, recipient)` which sets outbox.state='delivered', updates `messages.state='delivered'` and writes to `delivered_log` in a single transaction.
+- Requeue and eviction: `RecoverySweeper` periodically:
+  - requeues stale `in_flight` outbox rows back to `pending` (if `locked_at` is older than a threshold) so crashed consumers or brokers don't lose messages;
+  - evicts `delivered` outbox rows older than a retention threshold to reclaim space (or archive them if required).
+- Availability-triggered delivery: when a client registers (availability set to true), the broker triggers an immediate delivery attempt for that recipient: it claims (if any) the next pending outbox row and sends it. After each ACK the broker schedules the next claim for that recipient. This provides prompt recovery delivery on reconnect and preserves strict FIFO by keeping only a single in-flight per recipient.
+
+Why the outbox helps
+---------------------
+- Decouples acceptance and delivery so slow clients cannot block accepting new messages.
+- Makes durable acceptance idempotent and observable (outbox depth can be queried for monitoring/tests).
+- Enables straightforward eviction/archival of delivered items while keeping the `messages` table as the canonical payload store.
 
 How exactly-once is achieved (practical)
 --------------------------------------
@@ -102,3 +123,4 @@ If you want, I will now:
 - implement backpressure and DLQ features.
 
 Which should I implement next?"}]}
+
