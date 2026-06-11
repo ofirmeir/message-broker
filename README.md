@@ -35,11 +35,47 @@ cd D:\downloads\exercise\limitlesscnc\message-broker
 mvn -DskipTests package
 ```
 
+Example outputs you should see after a successful build:
+
+```powershell
+BUILD_OK
+```
+
 Run the broker (local manual run)
 
 ```powershell
 # Ensure your `java` points to JDK 17
 java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.Main
+```
+
+Run the broker on a custom port and DB file:
+
+```powershell
+java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.Main --db broker.db --port 9090
+```
+
+Run the stress harness against a broker already running in another terminal:
+
+```powershell
+java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.harness.StressHarness --no-launch-broker --host 127.0.0.1 --port 9090
+```
+
+Run the harness in fully self-contained mode, where it launches the broker as a separate JVM process:
+
+```powershell
+java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.harness.StressHarness
+```
+
+Run a shorter deterministic stress test with more actors and a fixed seed:
+
+```powershell
+java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.harness.StressHarness --actors 12 --duration-seconds 10 --seed 42
+```
+
+Run the harness with a different broker jar/classpath or custom restart cadence:
+
+```powershell
+java -cp target\message-broker-1.0-SNAPSHOT.jar org.example.harness.StressHarness --broker-classpath target\message-broker-1.0-SNAPSHOT.jar --broker-restart-every 100 --actor-crash-every 75
 ```
 
 Run tests (JUnit)

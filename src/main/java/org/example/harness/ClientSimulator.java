@@ -10,9 +10,11 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.HashMap;
 import java.util.Set;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Simple blocking TCP client simulator used by StressHarness.
@@ -27,12 +29,11 @@ public class ClientSimulator {
     private final ObjectMapper mapper = new ObjectMapper();
     private final Set<String> received = Collections.synchronizedSet(new HashSet<>());
     private final List<String> receivedOrder = Collections.synchronizedList(new ArrayList<>());
+    private final Map<String, Long> receivedAtNanos = Collections.synchronizedMap(new HashMap<>());
 
     public ClientSimulator(String id, String host, int port) {
         this.id = id; this.host = host; this.port = port;
     }
-
-    public String getId() { return id; }
 
     public void connect() throws Exception {
         socket = new Socket(host, port);
@@ -83,18 +84,14 @@ public class ClientSimulator {
                 }
                 JsonNode node = mapper.readTree(payload);
                 String type = node.has("type") ? node.get("type").asText() : "";
-                if ("send_ack".equals(type)) {
-                    // ignore
-                } else {
-                    // treat as message and ack
-                    if (node.has("id")) {
-                        String mid = node.get("id").asText();
-                        received.add(mid);
-                        receivedOrder.add(mid);
-                        // send ack
-                        String ack = mapper.createObjectNode().put("type","ack").put("message_id", mid).toString();
-                        sendJson(ack);
-                    }
+                if (!"send_ack".equals(type) && node.has("id")) {
+                    String mid = node.get("id").asText();
+                    receivedAtNanos.putIfAbsent(mid, System.nanoTime());
+                    received.add(mid);
+                    receivedOrder.add(mid);
+                    // send ack
+                    String ack = mapper.createObjectNode().put("type","ack").put("message_id", mid).toString();
+                    sendJson(ack);
                 }
             }
         } catch (Exception ex) {
@@ -104,6 +101,7 @@ public class ClientSimulator {
 
     public Set<String> getReceived() { return received; }
     public List<String> getReceivedOrder() { return receivedOrder; }
+    public Map<String, Long> getReceivedAtNanos() { return receivedAtNanos; }
     public void close() throws Exception { if (socket != null) socket.close(); }
 }
 
