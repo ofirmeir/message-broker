@@ -16,11 +16,12 @@ public class BrokerFaultToleranceTest {
     private Thread serverThread;
     private BrokerServer server;
     private int port = 9092;
+    private String dbPath;
 
     @BeforeEach
     public void setup() throws Exception {
         File f = File.createTempFile("broker-ft-", ".db");
-        String dbPath = f.getAbsolutePath();
+        dbPath = f.getAbsolutePath();
         // delete the zero-length file so Persistence can create schema
         f.delete();
         persistence = new Persistence(dbPath);
@@ -51,18 +52,28 @@ public class BrokerFaultToleranceTest {
         for (int i = 1; i <= N; i++) {
             a.sendMessage("m-"+i, "B", "p"+i);
             if (i == 3) {
+                persistence.getOutboxDepth("B"); // ensure message is persisted before next send
                 // simulate network drop for B
                 b.close();
-                // force requeue of in_flight (use -1 so cutoff > locked_at)
-                persistence.requeueStaleInFlight(-1);
                 // reconnect B
                 b = new ClientSimulator("B", "127.0.0.1", port);
                 b.connect();
             }
             Thread.sleep(20);
         }
+        int attempts = 0;
+        while(b.getReceived().size() < N && attempts<10) {
+            // wait for all messages to be received (some may be requeued after drop)
+            attempts++;
+            Thread.sleep(100);
+
+        }
         Thread.sleep(2000);
         Assertions.assertEquals(N, b.getReceived().size(), "B should receive all messages after reconnect");
+        // persistent client should still be recorded (wait briefly)
+        long dl = System.currentTimeMillis() + 1000;
+        while (System.currentTimeMillis() < dl && !persistence.clientExists("B")) Thread.sleep(10);
+        Assertions.assertTrue(persistence.clientExists("B"));
         a.close(); b.close();
     }
 
@@ -74,20 +85,37 @@ public class BrokerFaultToleranceTest {
         for (int i = 1; i <= N; i++) {
             a.sendMessage("c-"+i, "C", "p"+i);
         }
+        // wait for messages to be persisted to outbox before stopping the broker
+        long dl = System.currentTimeMillis() + 2000;
+        while (System.currentTimeMillis() < dl) {
+            int depth = persistence.getOutboxDepth("C");
+            System.out.println("DEBUG: outbox depth for C = " + depth);
+            if (depth >= N) break;
+            Thread.sleep(50);
+        }
+        Assertions.assertEquals(N, persistence.getOutboxDepth("C"), "Expected outbox rows for C before broker stop");
         // stop broker (simulate crash/restart)
         server.stop();
         TimeUnit.MILLISECONDS.sleep(200);
-        // restart broker with same DB
+        // restart broker with same DB: close and reopen persistence to simulate fresh process
+        persistence.close();
+        persistence = new Persistence(dbPath);
         server = new BrokerServer(port, persistence);
         serverThread = new Thread(server, "broker-ft-2");
         serverThread.setDaemon(true);
         serverThread.start();
         TimeUnit.MILLISECONDS.sleep(200);
+        // ensure any in_flight messages are requeued after crash
+//        persistence.requeueStaleInFlight(-1);
         // connect consumer and verify messages
         ClientSimulator c = new ClientSimulator("C", "127.0.0.1", port);
         c.connect();
         Thread.sleep(2000);
         Assertions.assertEquals(N, c.getReceived().size(), "C should receive messages after broker restart");
+        // persistent producer should still exist (wait briefly)
+        long dl2 = System.currentTimeMillis() + 1000;
+        while (System.currentTimeMillis() < dl2 && !persistence.clientExists("A")) Thread.sleep(10);
+        Assertions.assertTrue(persistence.clientExists("A"));
         a.close(); c.close();
     }
 
@@ -127,6 +155,10 @@ public class BrokerFaultToleranceTest {
         a.close(); b.close();
     }
 }
+
+
+
+
 
 
 

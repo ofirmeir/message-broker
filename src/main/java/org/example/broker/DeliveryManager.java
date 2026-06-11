@@ -44,8 +44,8 @@ public class DeliveryManager {
                 if (inFlight.containsKey(recipient)) continue;
                 ConnectionContext ctx = connections.get(recipient);
                 if (ctx == null) continue;
-                // try to claim
-                Optional<Message> opt = persistence.claimNextMessageForRecipient(recipient, "worker-" + Thread.currentThread().getId());
+                // try to claim from outbox
+                Optional<Message> opt = persistence.claimOutboxForRecipient(recipient, "worker-" + Thread.currentThread().getId());
                 if (opt.isPresent()) {
                     Message m = opt.get();
                     // enqueue to connection
@@ -71,7 +71,54 @@ public class DeliveryManager {
         String current = inFlight.get(recipient);
         if (current != null && current.equals(messageId)) {
             inFlight.remove(recipient);
+            // schedule next delivery for this recipient
+            try {
+                scheduler.schedule(() -> deliverNextFor(recipient), 10, TimeUnit.MILLISECONDS);
+            } catch (Exception ex) {
+                System.err.println("DeliveryManager schedule deliverNextFor failed: " + ex.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Trigger immediate delivery attempts for a specific client when it becomes available.
+     */
+    public void onClientAvailable(String clientId) {
+        try {
+            scheduler.execute(() -> deliverNextFor(clientId));
+        } catch (Exception ex) {
+            System.err.println("DeliveryManager.onClientAvailable failed: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * Attempt to claim and deliver a single pending outbox message for recipient.
+     * Respects single in-flight constraint.
+     */
+    private void deliverNextFor(String recipient) {
+        try {
+            // skip if already has in-flight or no connection
+            if (inFlight.containsKey(recipient)) return;
+            ConnectionContext ctx = connections.get(recipient);
+            if (ctx == null) return;
+            Optional<Message> opt = persistence.claimOutboxForRecipient(recipient, "onavail-" + recipient + "-" + System.nanoTime());
+            if (opt.isPresent()) {
+                Message m = opt.get();
+                byte[] payload = mapper.writeValueAsString(m).getBytes(StandardCharsets.UTF_8);
+                ByteBuffer framed = ByteBuffer.allocate(4 + payload.length);
+                framed.putInt(payload.length);
+                framed.put(payload);
+                framed.flip();
+                ctx.enqueueOutbound(framed);
+                inFlight.put(recipient, m.getId());
+            }
+        } catch (SQLException ex) {
+            System.err.println("DeliveryManager SQLException in deliverNextFor: " + ex.getMessage());
+        } catch (Exception ex) {
+            System.err.println("DeliveryManager exception in deliverNextFor: " + ex.getMessage());
         }
     }
 }
+
+
 

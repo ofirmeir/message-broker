@@ -47,6 +47,12 @@ public class BrokerIntegrationTest {
         ClientSimulator b = new ClientSimulator("B", "127.0.0.1", 9090);
         a.connect();
         b.connect();
+        // wait for persisted clients (registration is asynchronous)
+        long deadline = System.currentTimeMillis() + 1000;
+        while (System.currentTimeMillis() < deadline && !persistence.clientExists("A")) Thread.sleep(10);
+        while (System.currentTimeMillis() < deadline && !persistence.clientExists("B")) Thread.sleep(10);
+        Assertions.assertTrue(persistence.clientExists("A"));
+        Assertions.assertTrue(persistence.clientExists("B"));
 
         int N = 5;
         for (int i = 1; i <= N; i++) {
@@ -76,6 +82,8 @@ public class BrokerIntegrationTest {
         Assertions.assertEquals(0, q);
     }
 }
+
+
 
 
 

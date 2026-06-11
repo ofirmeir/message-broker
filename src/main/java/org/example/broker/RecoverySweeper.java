@@ -24,7 +24,12 @@ public class RecoverySweeper {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 int moved = persistence.requeueStaleInFlight(staleMillis);
-                if (moved > 0) System.out.println("RecoverySweeper requeued " + moved + " messages");
+                if (moved > 0) System.out.println("RecoverySweeper requeued messages: " + moved);
+                // also handle outbox requeue and eviction
+                int outRe = persistence.requeueStaleOutbox(staleMillis);
+                if (outRe > 0) System.out.println("RecoverySweeper requeued outbox: " + outRe);
+                int evicted = persistence.evictDeliveredOutboxOlderThan(24 * 60 * 60 * 1000); // 24h default
+                if (evicted > 0) System.out.println("RecoverySweeper evicted outbox rows: " + evicted);
             } catch (Exception ex) {
                 System.err.println("RecoverySweeper error: " + ex.getMessage());
             }
@@ -35,4 +40,5 @@ public class RecoverySweeper {
         scheduler.shutdownNow();
     }
 }
+
 

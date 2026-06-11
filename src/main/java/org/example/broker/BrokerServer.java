@@ -48,6 +48,13 @@ public class BrokerServer implements Runnable {
             recoverySweeper = new RecoverySweeper(persistence);
             recoverySweeper.start();
 
+            // mark persisted clients unavailable on startup so they must reconnect
+            try {
+                persistence.markAllClientsUnavailable();
+            } catch (Exception ex) {
+                System.err.println("Failed to mark clients unavailable on startup: " + ex.getMessage());
+            }
+
             System.out.println("BrokerServer listening on port " + port);
 
             while (!Thread.currentThread().isInterrupted()) {
@@ -101,6 +108,9 @@ public class BrokerServer implements Runnable {
             if (selector != null) selector.wakeup();
             if (selector != null) selector.close();
         } catch (IOException ignored) {}
+        try {
+            persistence.markAllClientsUnavailable();
+        } catch (Exception ignore) {}
     }
 
     private void handleAccept(SelectionKey key, Selector selector) throws IOException {
@@ -156,7 +166,27 @@ public class BrokerServer implements Runnable {
                     String clientId = node.get("client_id").asText();
                     ctx.setClientId(clientId);
                     connections.put(clientId, ctx);
+                    try {
+                        persistence.addClient(clientId);
+                        // mark available
+                        persistence.setClientAvailable(clientId, true);
+                        // trigger immediate delivery for any pending outbox messages
+                        if (deliveryManager != null) deliveryManager.onClientAvailable(clientId);
+                    } catch (Exception ex) {
+                        System.err.println("Failed to persist client registration: " + ex.getMessage());
+                    }
                     System.out.println("Registered client " + clientId);
+                    break;
+                case "deregister":
+                    String delId = node.get("client_id").asText();
+                    // remove from active registry and persistence
+                    connections.remove(delId);
+                    try {
+                        persistence.removeClient(delId);
+                    } catch (Exception ex) {
+                        System.err.println("Failed to remove client from persistence: " + ex.getMessage());
+                    }
+                    System.out.println("Deregistered client " + delId);
                     break;
                 case "send":
                     // build message
@@ -166,7 +196,7 @@ public class BrokerServer implements Runnable {
                     Long seq = node.has("seq") ? node.get("seq").asLong() : null;
                     String body = node.has("body") ? node.get("body").asText() : "";
                     Message m = new Message(id, from, to, seq, body, null);
-                    boolean inserted = persistence.insertMessage(m);
+                    boolean inserted = persistence.insertMessageWithOutbox(m);
                     // send quick ack to producer
                     JsonNode ack = mapper.createObjectNode().put("type", "send_ack").put("id", id).put("accepted", inserted);
                     sendJsonToContext(ctx, ack.toString());
@@ -175,7 +205,7 @@ public class BrokerServer implements Runnable {
                     String messageId = node.get("message_id").asText();
                     String recipient = ctx.getClientId();
                     if (recipient != null) {
-                        boolean ok = persistence.markDelivered(messageId, recipient);
+                        boolean ok = persistence.markOutboxDelivered(messageId, recipient);
                         if (ok) {
                             deliveryManager.onAck(recipient, messageId);
                         }
@@ -202,13 +232,22 @@ public class BrokerServer implements Runnable {
     private void closeContext(ConnectionContext ctx) {
         try {
             String cid = ctx.getClientId();
-            if (cid != null) connections.remove(cid);
+            if (cid != null) {
+                connections.remove(cid);
+                try { persistence.setClientAvailable(cid, false); } catch (Exception ignore) {}
+            }
             ctx.channel().close();
         } catch (IOException e) {
             // ignore
         }
     }
 }
+
+
+
+
+
+
 
 
 
